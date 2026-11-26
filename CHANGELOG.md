@@ -1,5 +1,15 @@
 # @chatlychat/widget-react — changelog
 
+## 0.28.0 — 2026-11-25
+
+- **Re-released so the caret range reaches `@chatlychat/widget-element@0.29.0`**
+  and with it `visitor: { tokenUrl }` and `conversation.out_of_scope`. No
+  source change here: the dependency is `workspace:*` in the monorepo and is
+  rewritten to a caret at publish time, so 0.27.1's published manifest pins
+  `^0.28.0` and a consumer of this package could not install the new element
+  however much they wanted it. A sibling's minor needs the dependent
+  re-released; that is the whole of this version.
+
 ## 0.27.1 — 2026-11-19
 
 - **0.27.0's `exactOptionalPropertyTypes` fix only reached four props.**
