@@ -1,5 +1,16 @@
 # @chatlychat/widget-react — changelog
 
+## 0.29.1 — 2026-11-30
+
+- **The empty-secret error named a variable that does not exist.** It told an
+  integrator to pass `secret: () => process.env.YOUR_SECRET ?? ''`, and the
+  docblock beside it said `process.env.X`. Both are now
+  `CHATLY_IDV_SECRET`, which is the name the published docs use. Only strings
+  changed — no behaviour — but this is the message somebody reads at the
+  moment identity verification is refusing to start, and a repo gate
+  (`check-env-documented`) had already scraped the two placeholders out of
+  this file as environment variables an operator cannot find.
+
 ## 0.29.0 — 2026-11-29
 
 - **`createIdentityHandler` accepts `secret` as a function, so it no longer

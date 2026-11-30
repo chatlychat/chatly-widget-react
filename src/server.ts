@@ -181,10 +181,10 @@ export interface ChatlyIdentityHandlerOptions {
    * should fail. A THUNK is resolved per request instead, for the one case
    * where creation time is too early: a Next.js route module is evaluated
    * during `next build` page-data collection, where runtime secrets are not
-   * set, so `secret: process.env.X!` fails the BUILD rather than the boot
+   * set, so `secret: process.env.CHATLY_IDV_SECRET!` fails the BUILD rather than the boot
    * (SlideCold, 2026-11-29).
    *
-   *     secret: () => process.env.CHATLY_IDENTITY_SECRET ?? ''
+   *     secret: () => process.env.CHATLY_IDV_SECRET ?? ''
    *
    * Per request rather than once-then-cached, so a rotated secret is picked
    * up without a redeploy — IDV rotation is designed to overlap, and a
@@ -426,7 +426,7 @@ export function createIdentityHandler(
         'config.identityVerification.secret — an empty secret produces a hash anyone can ' +
         'compute, so identity verification would be worse than off. If it is unset at ' +
         'module-evaluation time because your framework evaluates routes at build time, pass ' +
-        "a function instead: secret: () => process.env.YOUR_SECRET ?? ''.",
+        "a function instead: secret: () => process.env.CHATLY_IDV_SECRET ?? ''.",
     );
   }
   return async (request: Request): Promise<Response> => {
