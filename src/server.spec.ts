@@ -249,6 +249,278 @@ describe('createIdentityHandler', () => {
     );
   });
 
+  /*
+   * SlideCold, 2026-11-29. The creation-time throw above is right at runtime
+   * and wrong at BUILD time: a Next.js route module is evaluated during
+   * `next build` page-data collection, where runtime secrets are not set, so
+   * `secret: process.env.X!` failed the build of every app that used this
+   * helper as documented. The thunk form is the fix.
+   */
+  describe('a thunk secret, for frameworks that evaluate route modules at build time', () => {
+    it('is NOT called at creation — the whole point, since `next build` has no secret', () => {
+      let calls = 0;
+      const handler = createIdentityHandler({
+        secret: () => {
+          calls += 1;
+          return SECRET;
+        },
+        session: () => null,
+      });
+      expect(calls).toBe(0);
+      expect(typeof handler).toBe('function');
+    });
+
+    it('produces the same hash as the string form, so neither is a different contract', async () => {
+      const res = await createIdentityHandler({
+        secret: () => SECRET,
+        session: () => ({ externalId: 'user-1' }),
+      })(req());
+      const body = (await res.json()) as { identity: { userHash: string } | null };
+      expect(body.identity?.userHash).toBe(chatlyUserHash(SECRET, 'user-1'));
+    });
+
+    it('accepts an async thunk, because reading a secret can be a fetch', async () => {
+      const res = await createIdentityHandler({
+        secret: () => Promise.resolve(SECRET),
+        session: () => ({ externalId: 'user-1' }),
+      })(req());
+      const body = (await res.json()) as { identity: { userHash: string } | null };
+      expect(body.identity?.userHash).toBe(chatlyUserHash(SECRET, 'user-1'));
+    });
+
+    it('is re-read per request, so an overlapping secret rotation needs no redeploy', async () => {
+      let current = 'first-secret';
+      const handler = createIdentityHandler({
+        secret: () => current,
+        session: () => ({ externalId: 'user-1' }),
+      });
+      const one = (await (await handler(req())).json()) as { identity: { userHash: string } };
+      current = 'second-secret';
+      const two = (await (await handler(req())).json()) as { identity: { userHash: string } };
+      expect(one.identity.userHash).toBe(chatlyUserHash('first-secret', 'user-1'));
+      expect(two.identity.userHash).toBe(chatlyUserHash('second-secret', 'user-1'));
+      expect(one.identity.userHash).not.toBe(two.identity.userHash);
+    });
+
+    it('refuses an empty resolved secret for a SIGNED-OUT visitor too', async () => {
+      /*
+       * The ordering that matters. `session` is consulted AFTER the secret is
+       * resolved, so a handler with no usable secret fails for everyone. Check
+       * it after, and a signed-out visitor answers `{ identity: null }` from a
+       * broken route — which passes every smoke test that does not sign in,
+       * and is exactly the failure the string form's creation-time throw
+       * exists to prevent.
+       */
+      const handler = createIdentityHandler({ secret: () => '', session: () => null });
+      await expect(handler(req())).rejects.toThrow(/returned an empty string/);
+    });
+
+    it('does not consult `session` at all when the secret is unusable', async () => {
+      let asked = false;
+      const handler = createIdentityHandler({
+        secret: () => '',
+        session: () => {
+          asked = true;
+          return null;
+        },
+      });
+      await expect(handler(req())).rejects.toThrow(/empty string/);
+      expect(asked).toBe(false);
+    });
+  });
+
+  /*
+   * SlideCold, 2026-11-29. The channel supports IDV v2 `identityToken` with
+   * signed attributes, and this helper only ever answered v1 — so signing a
+   * plan meant hand-rolling an HS256 JWT against a claim contract that is
+   * not published anywhere a customer reads.
+   *
+   * The claim shape asserted here is `identityTokenClaimsSchema`'s, from
+   * `apps/api/src/modules/widget/widget-identity-token.ts`. It is pinned by
+   * hand because this package cannot import the API; if that schema changes,
+   * THIS is the file that has to change with it.
+   */
+  describe('IDV v2: minting an identityToken', () => {
+    const decode = (
+      token: string,
+    ): { header: Record<string, unknown>; claims: Record<string, unknown> } => {
+      const [h, c] = token.split('.');
+      return {
+        header: JSON.parse(Buffer.from(h ?? '', 'base64url').toString('utf8')) as Record<
+          string,
+          unknown
+        >,
+        claims: JSON.parse(Buffer.from(c ?? '', 'base64url').toString('utf8')) as Record<
+          string,
+          unknown
+        >,
+      };
+    };
+    const tokenFrom = async (res: Response): Promise<string> => {
+      const body = (await res.json()) as { identity: { identityToken?: string } | null };
+      const token = body.identity?.identityToken;
+      expect(typeof token).toBe('string');
+      return token as string;
+    };
+
+    it('answers externalId + identityToken, and NOT an unsigned copy of the fields', async () => {
+      const res = await createIdentityHandler({
+        secret: SECRET,
+        publicId: 'acme-web',
+        session: () => ({ externalId: 'user-1', email: 'ada@acme.test', name: 'Ada' }),
+      })(req());
+      const body = (await res.json()) as { identity: Record<string, unknown> };
+      expect(Object.keys(body.identity).sort()).toEqual(['externalId', 'identityToken']);
+      // The signed fields live in the token; an unsigned twin beside them
+      // would invite a reader to trust whichever they found first.
+      expect(body.identity['userHash']).toBeUndefined();
+      expect(body.identity['email']).toBeUndefined();
+    });
+
+    it('signs HS256 over the claims the server requires, with the audience it checks', async () => {
+      const token = await tokenFrom(
+        await createIdentityHandler({
+          secret: SECRET,
+          publicId: 'acme-web',
+          session: () => ({ externalId: 'user-1' }),
+        })(req()),
+      );
+      const { header, claims } = decode(token);
+      expect(header).toEqual({ alg: 'HS256', typ: 'JWT' });
+      expect(claims['sub']).toBe('user-1');
+      // `identityTokenAudience(publicId)` on the server. Without this check a
+      // token minted for one channel replays at another sharing the secret.
+      expect(claims['aud']).toBe('chatly:acme-web');
+      // BOTH required: the server refuses a token missing either, because an
+      // identity assertion with no expiry cannot have its lifetime bounded.
+      expect(typeof claims['iat']).toBe('number');
+      expect(typeof claims['exp']).toBe('number');
+      expect((claims['exp'] as number) - (claims['iat'] as number)).toBe(120);
+    });
+
+    it('produces a signature that verifies against the secret, and only that secret', async () => {
+      const token = await tokenFrom(
+        await createIdentityHandler({
+          secret: SECRET,
+          publicId: 'acme-web',
+          session: () => ({ externalId: 'user-1' }),
+        })(req()),
+      );
+      const [h, c, sig] = token.split('.');
+      const expected = createHmac('sha256', SECRET).update(`${h}.${c}`).digest('base64url');
+      expect(sig).toBe(expected);
+      expect(sig).not.toBe(createHmac('sha256', 'other').update(`${h}.${c}`).digest('base64url'));
+    });
+
+    it('signs attrs, which is the whole reason the option exists', async () => {
+      const token = await tokenFrom(
+        await createIdentityHandler({
+          secret: SECRET,
+          publicId: 'acme-web',
+          attrs: () => Promise.resolve({ plan: 'pro', igAccounts: 3 }),
+          session: () => ({ externalId: 'user-1' }),
+        })(req()),
+      );
+      expect(decode(token).claims['attrs']).toEqual({ plan: 'pro', igAccounts: 3 });
+    });
+
+    it('hands `attrs` the request, so a plan can be read from a cookie', async () => {
+      const seen: string[] = [];
+      await createIdentityHandler({
+        secret: SECRET,
+        publicId: 'acme-web',
+        attrs: (request) => {
+          seen.push(request.headers.get('cookie') ?? '');
+          return {};
+        },
+        session: () => ({ externalId: 'user-1' }),
+      })(new Request('https://shop.example/i', { headers: { cookie: 'sid=abc' } }));
+      expect(seen).toEqual(['sid=abc']);
+    });
+
+    it('signs phone in v2 and IGNORES it in v1, rather than dropping it silently', async () => {
+      const subject = { externalId: 'user-1', phone: '+15551234567' } as const;
+      const v2 = await tokenFrom(
+        await createIdentityHandler({
+          secret: SECRET,
+          publicId: 'acme-web',
+          session: () => subject,
+        })(req()),
+      );
+      expect(decode(v2).claims['phone']).toBe('+15551234567');
+      // v1 has no envelope field for it, so it must not appear as though it had.
+      const v1 = (await (
+        await createIdentityHandler({ secret: SECRET, session: () => subject })(req())
+      ).json()) as { identity: Record<string, unknown> };
+      expect(v1.identity['phone']).toBeUndefined();
+      expect(v1.identity['userHash']).toBe(chatlyUserHash(SECRET, 'user-1'));
+    });
+
+    it('refuses `attrs` without `publicId` at creation, not by dropping them', () => {
+      expect(() =>
+        createIdentityHandler({
+          secret: SECRET,
+          attrs: () => ({ plan: 'pro' }),
+          session: () => null,
+        }),
+      ).toThrow(/`attrs` needs `publicId`/);
+    });
+
+    it('refuses a lifetime over the server ceiling, rather than minting refused tokens', () => {
+      expect(() =>
+        createIdentityHandler({
+          secret: SECRET,
+          publicId: 'acme-web',
+          tokenLifetimeSeconds: 301,
+          session: () => null,
+        }),
+      ).toThrow(/exceeds the 300s maximum/);
+      expect(() =>
+        createIdentityHandler({
+          secret: SECRET,
+          publicId: 'acme-web',
+          tokenLifetimeSeconds: 300,
+          session: () => null,
+        }),
+      ).not.toThrow();
+    });
+
+    it('refuses an oversized token and names attrs, which the API cannot', async () => {
+      /*
+       * Over `MAX_TOKEN_BYTES` the API answers null from `readIdentityToken`,
+       * which is indistinguishable from a forged signature — the integrator
+       * sees "verification failed" and nothing about size.
+       */
+      const handler = createIdentityHandler({
+        secret: SECRET,
+        publicId: 'acme-web',
+        attrs: () => ({ blob: 'x'.repeat(5000) }),
+        session: () => ({ externalId: 'user-1' }),
+      });
+      await expect(handler(req())).rejects.toThrow(/over the 4096-byte limit/);
+      await expect(handler(req())).rejects.toThrow(/attrs/);
+    });
+
+    it('still answers v1 when `publicId` is absent, so nothing existing moved', async () => {
+      const body = (await (
+        await createIdentityHandler({ secret: SECRET, session: () => ({ externalId: 'user-1' }) })(
+          req(),
+        )
+      ).json()) as { identity: Record<string, unknown> };
+      expect(body.identity['userHash']).toBe(chatlyUserHash(SECRET, 'user-1'));
+      expect(body.identity['identityToken']).toBeUndefined();
+    });
+
+    it('sets no-store on a v2 answer too \u2014 a token is more cacheable-looking, not less', async () => {
+      const res = await createIdentityHandler({
+        secret: SECRET,
+        publicId: 'acme-web',
+        session: () => ({ externalId: 'user-1' }),
+      })(req());
+      expect(res.headers.get('cache-control')).toBe('no-store');
+    });
+  });
+
   it('has a browser stub that throws at creation, naming the threat', () => {
     expect(typeof browserHandler).toBe('function');
     expect(() => browserHandler({ secret: 'shh', session: () => null })).toThrow(

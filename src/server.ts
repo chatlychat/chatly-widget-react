@@ -164,11 +164,34 @@ export interface ChatlyIdentitySubject {
   readonly externalId: string;
   readonly email?: string;
   readonly name?: string;
+  /**
+   * IDV v2 only. `phone` is a signable claim but is NOT part of the v1
+   * envelope, so it is ignored unless `publicId` is set and a token is being
+   * minted — silently dropping it into a `userHash` answer would look like
+   * it had taken effect.
+   */
+  readonly phone?: string;
 }
 
 export interface ChatlyIdentityHandlerOptions {
-  /** The web channel's `config.identityVerification.secret`. Server-only. */
-  readonly secret: string;
+  /**
+   * The web channel's `config.identityVerification.secret`. Server-only.
+   *
+   * A STRING is validated at creation, which is where a missing env var
+   * should fail. A THUNK is resolved per request instead, for the one case
+   * where creation time is too early: a Next.js route module is evaluated
+   * during `next build` page-data collection, where runtime secrets are not
+   * set, so `secret: process.env.X!` fails the BUILD rather than the boot
+   * (SlideCold, 2026-11-29).
+   *
+   *     secret: () => process.env.CHATLY_IDENTITY_SECRET ?? ''
+   *
+   * Per request rather than once-then-cached, so a rotated secret is picked
+   * up without a redeploy — IDV rotation is designed to overlap, and a
+   * handler holding the old value through its process lifetime is the one
+   * way to turn an overlapping rotation into an outage.
+   */
+  readonly secret: string | (() => string | Promise<string>);
   /**
    * Who is signed in on THIS request, or `null` for a signed-out visitor.
    *
@@ -179,6 +202,115 @@ export interface ChatlyIdentityHandlerOptions {
   readonly session: (
     request: Request,
   ) => ChatlyIdentitySubject | null | Promise<ChatlyIdentitySubject | null>;
+  /**
+   * Set this to mint an IDV v2 `identityToken` instead of a v1 `userHash`.
+   *
+   * It is the channel's `publicId`, and it is required for v2 because the
+   * token's audience is `chatly:<publicId>` — the server checks it, so a
+   * token minted without it is refused. That audience check is what stops a
+   * token minted for one channel being replayed at another that shares a
+   * secret.
+   *
+   * Leave it unset and nothing changes: the handler answers v1, exactly as
+   * before.
+   */
+  readonly publicId?: string;
+  /**
+   * IDV v2 only. Extra signed attributes for this visitor — a plan, a seat
+   * count, anything your agents should be able to trust.
+   *
+   *     attrs: async (request) => ({ plan: await planFor(request) })
+   *
+   * These land in the token's `attrs` claim, so the API treats them as
+   * asserted by your server rather than typed by the browser. Requires
+   * `publicId`; passing it without one throws at creation rather than
+   * quietly answering v1 without the attributes.
+   */
+  readonly attrs?: (request: Request) => Record<string, unknown> | Promise<Record<string, unknown>>;
+  /**
+   * IDV v2 only. How long the minted token is valid, in seconds.
+   *
+   * Default 120. The server refuses anything declaring more than 300
+   * (`IDENTITY_TOKEN_MAX_LIFETIME_SECONDS`), so this is validated at
+   * creation against that ceiling instead of minting tokens every request
+   * that the door will reject.
+   *
+   * Short is correct: the token asserts WHO SOMEBODY IS and is presented
+   * once, at `init`. The widget re-fetches from this endpoint when it needs
+   * a fresh one.
+   */
+  readonly tokenLifetimeSeconds?: number;
+}
+
+/**
+ * The server's ceiling on `exp - iat`, from
+ * `IDENTITY_TOKEN_MAX_LIFETIME_SECONDS` in
+ * `apps/api/src/modules/widget/widget-identity-token.ts`. A token declaring
+ * more is refused at the door, so it is checked here instead of minted.
+ */
+const IDENTITY_TOKEN_MAX_LIFETIME_SECONDS = 300;
+
+/** Default lifetime. Short because the token is presented once, at `init`. */
+const IDENTITY_TOKEN_DEFAULT_LIFETIME_SECONDS = 120;
+
+/**
+ * The server's `MAX_TOKEN_BYTES`. Over this the API returns null from
+ * `readIdentityToken` — which is indistinguishable from a bad signature, so
+ * an integrator who oversizes `attrs` would see only "verification failed".
+ * Refused here, where the cause is nameable.
+ */
+const IDENTITY_TOKEN_MAX_BYTES = 4096;
+
+/**
+ * Mint the IDV v2 `identityToken` — an HS256 JWT the API verifies in
+ * `readIdentityToken`.
+ *
+ * Hand-rolled rather than pulled from `jose`, because this package's only
+ * dependency is `@chatlychat/widget-element` and HS256 is one HMAC over
+ * `base64url(header) + "." + base64url(payload)`. A JWT library here would
+ * be a dependency for twelve lines.
+ *
+ * The claim shape is `identityTokenClaimsSchema`'s, and every required part
+ * of it is set: `sub`, and BOTH `iat` and `exp` — the server refuses a token
+ * missing either, because an identity assertion with no expiry is one whose
+ * lifetime cannot be bounded.
+ */
+function mintIdentityToken(
+  secret: string,
+  publicId: string,
+  subject: ChatlyIdentitySubject,
+  attrs: Record<string, unknown> | undefined,
+  lifetimeSeconds: number,
+  now: number,
+): string {
+  const issued = Math.floor(now / 1000);
+  const claims: Record<string, unknown> = {
+    sub: subject.externalId,
+    // `chatly:<publicId>`, which is `identityTokenAudience()` on the server.
+    aud: `chatly:${publicId}`,
+    iat: issued,
+    exp: issued + lifetimeSeconds,
+    ...(subject.email === undefined ? {} : { email: subject.email }),
+    ...(subject.name === undefined ? {} : { name: subject.name }),
+    ...(subject.phone === undefined ? {} : { phone: subject.phone }),
+    ...(attrs === undefined ? {} : { attrs }),
+  };
+  const b64 = (value: object): string =>
+    Buffer.from(JSON.stringify(value), 'utf8').toString('base64url');
+  const signingInput = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64(claims)}`;
+  const signature = createHmac('sha256', secret).update(signingInput).digest('base64url');
+  const token = `${signingInput}.${signature}`;
+  if (Buffer.byteLength(token, 'utf8') > IDENTITY_TOKEN_MAX_BYTES) {
+    throw new Error(
+      `createIdentityHandler: the minted identityToken is ${String(
+        Buffer.byteLength(token, 'utf8'),
+      )} bytes, over the ${String(IDENTITY_TOKEN_MAX_BYTES)}-byte limit the API accepts. ` +
+        'Almost always `attrs` — send ids rather than whole objects, and let the agent ' +
+        'look the rest up. An oversized token is refused as "verification failed", which ' +
+        'names nothing.',
+    );
+  }
+  return token;
 }
 
 /**
@@ -235,9 +367,16 @@ export interface ChatlyIdentityHandlerOptions {
  * said so, and lets an error from `session` propagate as the framework's own
  * 500 — which is the honest signal, and the one the loop ignores.
  *
- * @throws at CREATION time if the secret is empty or this runs in a browser,
- * so a missing env var fails at boot rather than per request. An empty secret
- * produces a digest every attacker can also compute.
+ * @throws at CREATION time if a STRING secret is empty or this runs in a
+ * browser, so a missing env var fails at boot rather than per request. An
+ * empty secret produces a digest every attacker can also compute.
+ *
+ * A THUNK secret cannot be checked at creation — that is the whole reason it
+ * exists — so it is resolved and checked on every request, BEFORE `session`
+ * is consulted. Checking it after would let a signed-OUT visitor answer
+ * `{ identity: null }` from a handler with no usable secret, so the route
+ * would pass any smoke test that does not sign in and fail only for real
+ * users. That ordering is the one subtle thing about the lazy form.
  */
 export function createIdentityHandler(
   options: ChatlyIdentityHandlerOptions,
@@ -250,24 +389,92 @@ export function createIdentityHandler(
    * does not sign in.
    */
   refuseInBrowser();
-  if (options.secret.length === 0) {
+  /*
+   * `attrs` with no `publicId` cannot be honoured: the attributes only exist
+   * inside a v2 token, and a token needs the audience. Refused at creation
+   * rather than answering v1 without them, which is the `half-shipped
+   * config` failure — accepted on the way in, honoured nowhere.
+   */
+  if (options.attrs !== undefined && options.publicId === undefined) {
+    throw new Error(
+      'createIdentityHandler: `attrs` needs `publicId`. Signed attributes travel in an IDV ' +
+        "v2 identityToken, and the token's audience is `chatly:<publicId>` \u2014 without it " +
+        'there is nothing to mint, and the handler would answer a v1 userHash with your ' +
+        'attributes silently dropped.',
+    );
+  }
+  const lifetime = options.tokenLifetimeSeconds ?? IDENTITY_TOKEN_DEFAULT_LIFETIME_SECONDS;
+  if (options.publicId !== undefined) {
+    if (!Number.isInteger(lifetime) || lifetime < 1) {
+      throw new Error(
+        'createIdentityHandler: `tokenLifetimeSeconds` must be a positive whole number of ' +
+          'seconds.',
+      );
+    }
+    if (lifetime > IDENTITY_TOKEN_MAX_LIFETIME_SECONDS) {
+      throw new Error(
+        `createIdentityHandler: tokenLifetimeSeconds ${String(lifetime)} exceeds the ` +
+          `${String(IDENTITY_TOKEN_MAX_LIFETIME_SECONDS)}s maximum the API accepts, so every ` +
+          'token minted would be refused. An identity token is presented once, at `init`; ' +
+          'the widget re-fetches when it needs a fresh one.',
+      );
+    }
+  }
+  if (typeof options.secret === 'string' && options.secret.length === 0) {
     throw new Error(
       'createIdentityHandler: secret is empty. Pass the channel’s ' +
         'config.identityVerification.secret — an empty secret produces a hash anyone can ' +
-        'compute, so identity verification would be worse than off.',
+        'compute, so identity verification would be worse than off. If it is unset at ' +
+        'module-evaluation time because your framework evaluates routes at build time, pass ' +
+        "a function instead: secret: () => process.env.YOUR_SECRET ?? ''.",
     );
   }
   return async (request: Request): Promise<Response> => {
+    /*
+     * Resolved BEFORE `session`, so a misconfigured thunk fails for a
+     * signed-out visitor too. See the `@throws` note above for why that
+     * ordering matters more than it looks.
+     */
+    const secret = typeof options.secret === 'string' ? options.secret : await options.secret();
+    if (secret.length === 0) {
+      throw new Error(
+        'createIdentityHandler: the secret function returned an empty string. It is read on ' +
+          'every request, so this is a runtime configuration fault — check the environment ' +
+          'variable is set where this handler actually runs, not only where it was built. An ' +
+          'empty secret produces a hash anyone can compute.',
+      );
+    }
     const subject = await options.session(request);
+    /*
+     * v2 answers `{ externalId, identityToken }` and nothing else. The
+     * email, name, phone and attrs are INSIDE the token, where the server
+     * treats them as asserted by this server; repeating them alongside
+     * would ship an unsigned copy of the same fields and invite a reader to
+     * trust whichever one they happened to find. `externalId` stays because
+     * the token's `sub` must match it, and a mismatch is a loud 403 rather
+     * than a silent preference for one of them.
+     */
     const identity =
       subject === null
         ? null
-        : {
-            externalId: subject.externalId,
-            ...(subject.email === undefined ? {} : { email: subject.email }),
-            ...(subject.name === undefined ? {} : { name: subject.name }),
-            userHash: chatlyUserHash(options.secret, subject.externalId),
-          };
+        : options.publicId !== undefined
+          ? {
+              externalId: subject.externalId,
+              identityToken: mintIdentityToken(
+                secret,
+                options.publicId,
+                subject,
+                options.attrs === undefined ? undefined : await options.attrs(request),
+                lifetime,
+                Date.now(),
+              ),
+            }
+          : {
+              externalId: subject.externalId,
+              ...(subject.email === undefined ? {} : { email: subject.email }),
+              ...(subject.name === undefined ? {} : { name: subject.name }),
+              userHash: chatlyUserHash(secret, subject.externalId),
+            };
     return new Response(JSON.stringify({ identity }), {
       headers: {
         'content-type': 'application/json; charset=utf-8',

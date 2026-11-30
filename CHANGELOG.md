@@ -1,5 +1,36 @@
 # @chatlychat/widget-react — changelog
 
+## 0.29.0 — 2026-11-29
+
+- **`createIdentityHandler` accepts `secret` as a function, so it no longer
+  fails `next build`.** The creation-time check on an empty secret is right at
+  runtime and wrong at build time: a Next.js route module is evaluated during
+  `next build` page-data collection, where runtime secrets are not set, so the
+  documented `secret: process.env.X!` form failed the BUILD of every app that
+  used it. A thunk is not called at creation, and is resolved per request —
+  which also means an overlapping secret rotation needs no redeploy, where a
+  cached value would turn a rotation designed to overlap into an outage. The
+  resolved secret is checked BEFORE `session` is consulted, so a bad
+  environment fails for signed-out visitors too instead of passing every smoke
+  test that does not sign in. The string form is unchanged. Reported by an
+  integrator wiring a Next 14.2 app on 2026-11-29.
+
+- **`createIdentityHandler` can mint an IDV v2 `identityToken`.** Pass
+  `publicId` and it signs an HS256 token instead of computing a `userHash`;
+  pass `attrs` and your own attributes — a plan, a seat count — are signed
+  claims the API treats as asserted by your server. Previously this meant
+  hand-rolling a JWT against a claim contract published nowhere a customer
+  reads. `phone` is now a signable subject field (v2 only; it has no v1
+  envelope field, so it is ignored rather than silently dropped into a hash
+  answer). No new dependency: HS256 is one HMAC over the signing input.
+
+  Four server rules are enforced at the helper rather than discovered as a
+  403: `publicId` is required for v2 (the audience is `chatly:<publicId>`,
+  which is what stops cross-channel replay); `attrs` without `publicId`
+  throws at creation; `tokenLifetimeSeconds` defaults to 120 and is refused
+  over 300; and a token over 4096 bytes is refused by name, because the API
+  rejects an oversized one as plain "verification failed".
+
 ## 0.28.0 — 2026-11-25
 
 - **Re-released so the caret range reaches `@chatlychat/widget-element@0.29.0`**
